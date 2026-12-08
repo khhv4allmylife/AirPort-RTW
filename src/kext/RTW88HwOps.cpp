@@ -103,10 +103,9 @@ static dma_addr_t compat_dma_map(struct device *, void *ptr, size_t size, int di
     if (!g_pci_dev_instance || !ptr) return 0;
 
     IOPhysicalAddress phys = 0;
-    void *bounce = g_pci_dev_instance->allocCoherent(size, &phys);
+    void *bounce = g_pci_dev_instance->allocBounce(size, &phys, ptr);
     if (!bounce) return 0;
 
-    g_pci_dev_instance->setBounceOrigVA(phys, ptr);
     if (dir == 1 || dir == 2)
         memcpy(bounce, ptr, size);
     return (dma_addr_t)phys;

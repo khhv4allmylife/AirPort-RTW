@@ -354,6 +354,8 @@ void AirPortRTW::diagnosticsTimerFired(OSObject *owner, IOTimerEventSource *time
         self->setProperty("TX_BATCH_FLUSHES", (uint64_t)self->_ieee80211->txBatchFlushes(), 32);
         self->setProperty("TX_BATCH_PENDING", (uint64_t)self->_ieee80211->txBatchPending(), 32);
     }
+    self->setProperty("DMA_BOUNCE_POOL_HITS", (uint64_t)__atomic_load_n(&self->_bouncePoolHits, __ATOMIC_RELAXED), 32);
+    self->setProperty("DMA_BOUNCE_POOL_MISSES", (uint64_t)__atomic_load_n(&self->_bouncePoolMisses, __ATOMIC_RELAXED), 32);
     self->setProperty("RX_DEFER_QUEUED", (uint64_t)__atomic_load_n(&self->_deferredRxQueued, __ATOMIC_RELAXED), 32);
     self->setProperty("RX_DEFER_DROPPED", (uint64_t)__atomic_load_n(&self->_deferredRxDropped, __ATOMIC_RELAXED), 32);
     self->setProperty("RX_DEFER_PROCESSED", (uint64_t)self->_deferredRxProcessed, 32);
@@ -674,7 +676,9 @@ int AirPortRTW::pciFindCapability(int cap)
     return value ? (int)offset : 0;
 }
 
-void *AirPortRTW::allocCoherent(size_t size, IOPhysicalAddress *phys)
+/* Allocate and describe one DMA buffer. The entry is not yet visible to
+ * lookups; the caller inserts it into _dma under _dmaLock. */
+RTW88DMAEntry *AirPortRTW::allocDMAEntry(size_t size, unsigned cls)
 {
     /* DMA unmaps can be deferred by IRQ/NAPI. Reclaim them whenever allocation
      * returns to a sleepable thread so sustained traffic cannot grow the list. */
@@ -693,83 +697,117 @@ void *AirPortRTW::allocCoherent(size_t size, IOPhysicalAddress *phys)
     void *va = desc->getBytesNoCopy();
     if (!va || !pa) { desc->complete(); desc->release(); return nullptr; }
     memset(va, 0, size);
-    if (phys) *phys = pa;
 
     RTW88DMAEntry *entry = (RTW88DMAEntry *)IOMallocZero(sizeof(RTW88DMAEntry));
     if (!entry) { desc->complete(); desc->release(); return nullptr; }
     entry->desc = desc; entry->virt = va; entry->phys = pa; entry->size = size;
+    entry->cls = cls;
+    return entry;
+}
+
+/* Release an entry that is no longer in _dma (list, hash or pool). May run in
+ * IRQ/NAPI context, where the descriptor cannot be released directly. */
+void AirPortRTW::retireDMAEntry(RTW88DMAEntry *e)
+{
+    if (preemption_enabled()) {
+        e->desc->complete(); e->desc->release(); IOFree(e, sizeof(*e));
+    } else {
+        IOSimpleLockLock(_pendingFreeLock);
+        e->next = _dmaPendingFree; _dmaPendingFree = e;
+        IOSimpleLockUnlock(_pendingFreeLock);
+    }
+}
+
+void *AirPortRTW::allocCoherent(size_t size, IOPhysicalAddress *phys)
+{
+    /* Long-lived allocations (descriptor rings): never pooled. */
+    RTW88DMAEntry *entry = allocDMAEntry(size, 0);
+    if (!entry) return nullptr;
+    if (phys) *phys = entry->phys;
 
     IOSimpleLockLock(_dmaLock);
-    entry->next = _dmaList;
-    _dmaList = entry;
+    _dma.insert(entry);
     IOSimpleLockUnlock(_dmaLock);
-    return va;
+    return entry->virt;
+}
+
+/* Per-packet bounce buffer for dma_map_single(). Steady-state traffic recycles
+ * buffers through the pool, so it allocates nothing and does one O(1) insert. */
+void *AirPortRTW::allocBounce(size_t size, IOPhysicalAddress *phys, void *orig_va)
+{
+    const unsigned cls = RTW88DMA::classFor(size);
+    RTW88DMAEntry *e = nullptr;
+    if (cls) {
+        IOSimpleLockLock(_dmaLock);
+        e = _dma.poolGet(cls);
+        IOSimpleLockUnlock(_dmaLock);
+    }
+    if (e) {
+        /* Exclusively ours until inserted. Clear only the head (RX descriptor
+         * area); the rest is overwritten by the copy-in or by the device. */
+        memset(e->virt, 0, size < 128 ? size : 128);
+        __atomic_add_fetch(&_bouncePoolHits, 1U, __ATOMIC_RELAXED);
+    } else {
+        e = allocDMAEntry(cls ? RTW88DMA::kClassBytes[cls - 1] : size, cls);
+        if (!e) return nullptr;
+        __atomic_add_fetch(&_bouncePoolMisses, 1U, __ATOMIC_RELAXED);
+    }
+    e->size = size;          /* requested length bounds the sync copy */
+    e->orig_va = orig_va;
+
+    IOSimpleLockLock(_dmaLock);
+    _dma.insert(e);
+    IOSimpleLockUnlock(_dmaLock);
+    if (phys) *phys = e->phys;
+    return e->virt;
 }
 
 void AirPortRTW::freeCoherent(size_t size, void *virt, IOPhysicalAddress phys)
 {
     IOSimpleLockLock(_dmaLock);
-    RTW88DMAEntry **prev = &_dmaList;
-    for (RTW88DMAEntry *e = _dmaList; e; e = e->next) {
-        if (e->virt == virt) {
-            *prev = e->next;
-            IOSimpleLockUnlock(_dmaLock);
-            if (preemption_enabled()) {
-                e->desc->complete(); e->desc->release(); IOFree(e, sizeof(*e));
-            } else {
-                IOSimpleLockLock(_pendingFreeLock);
-                e->next = _dmaPendingFree; _dmaPendingFree = e;
-                IOSimpleLockUnlock(_pendingFreeLock);
-            }
-            return;
-        }
-        prev = &e->next;
-    }
+    RTW88DMAEntry *e = _dma.findVirt(virt);
+    if (e) _dma.remove(e);
     IOSimpleLockUnlock(_dmaLock);
-    IOLog("AirPortRTW: freeCoherent: virt %p not found\n", virt);
+    if (!e) {
+        IOLog("AirPortRTW: freeCoherent: virt %p not found\n", virt);
+        return;
+    }
+    retireDMAEntry(e);
 }
 
 void AirPortRTW::freeCoherentByPhys(IOPhysicalAddress phys)
 {
     IOSimpleLockLock(_dmaLock);
-    RTW88DMAEntry **prev = &_dmaList;
-    for (RTW88DMAEntry *e = _dmaList; e; e = e->next) {
-        if (e->phys == phys) {
-            *prev = e->next;
-            IOSimpleLockUnlock(_dmaLock);
-            if (preemption_enabled()) {
-                e->desc->complete(); e->desc->release(); IOFree(e, sizeof(*e));
-            } else {
-                IOSimpleLockLock(_pendingFreeLock);
-                e->next = _dmaPendingFree; _dmaPendingFree = e;
-                IOSimpleLockUnlock(_pendingFreeLock);
-            }
-            return;
-        }
-        prev = &e->next;
+    RTW88DMAEntry *e = _dma.findPhys((uint64_t)phys);
+    bool pooled = false;
+    if (e) {
+        _dma.remove(e);
+        /* Safe in any context: the pool needs only this spinlock. */
+        pooled = !_dmaClosed && _dma.poolPut(e);
     }
     IOSimpleLockUnlock(_dmaLock);
+    if (e && !pooled)
+        retireDMAEntry(e);
 }
 
 void AirPortRTW::setBounceOrigVA(IOPhysicalAddress phys, void *orig_va)
 {
     IOSimpleLockLock(_dmaLock);
-    for (RTW88DMAEntry *e = _dmaList; e; e = e->next) {
-        if (e->phys == phys) { e->orig_va = orig_va; break; }
-    }
+    RTW88DMAEntry *e = _dma.findPhys((uint64_t)phys);
+    if (e) e->orig_va = orig_va;
     IOSimpleLockUnlock(_dmaLock);
 }
 
 void AirPortRTW::syncBounceForCpu(IOPhysicalAddress dma, size_t size)
 {
     IOSimpleLockLock(_dmaLock);
-    for (RTW88DMAEntry *e = _dmaList; e; e = e->next) {
-        if (e->phys == dma && e->orig_va && e->virt) {
-            size_t copy_len = (size <= e->size) ? size : e->size;
-            IOSimpleLockUnlock(_dmaLock);
-            memcpy(e->orig_va, e->virt, copy_len);
-            return;
-        }
+    RTW88DMAEntry *e = _dma.findPhys((uint64_t)dma);
+    if (e && e->orig_va && e->virt) {
+        size_t copy_len = (size <= e->size) ? size : e->size;
+        void *src = e->virt, *dst = e->orig_va;
+        IOSimpleLockUnlock(_dmaLock);
+        memcpy(dst, src, copy_len);
+        return;
     }
     IOSimpleLockUnlock(_dmaLock);
 }
@@ -832,11 +870,21 @@ void AirPortRTW::releaseDMAEntries()
     if (!_dmaLock) return;
 
     IOSimpleLockLock(_dmaLock);
-    RTW88DMAEntry *list = _dmaList;
-    _dmaList = nullptr;
+    _dmaClosed = true;                      /* no further pooling */
+    RTW88DMAEntry *list = _dma.drainAll();
+    RTW88DMAEntry *idle = _dma.drainPool();
     IOSimpleLockUnlock(_dmaLock);
 
     for (RTW88DMAEntry *entry = list; entry; ) {
+        RTW88DMAEntry *next = entry->next;
+        if (entry->desc) {
+            entry->desc->complete();
+            entry->desc->release();
+        }
+        IOFree(entry, sizeof(*entry));
+        entry = next;
+    }
+    for (RTW88DMAEntry *entry = idle; entry; ) {
         RTW88DMAEntry *next = entry->next;
         if (entry->desc) {
             entry->desc->complete();

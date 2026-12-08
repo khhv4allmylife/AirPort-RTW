@@ -70,6 +70,10 @@ struct RTW88DMAEntry {
     size_t   size;
     void    *orig_va;
     RTW88DMAEntry *next;
+    /* Added with RTW88DMAIndex.hpp; IOMallocZero leaves them zeroed. */
+    RTW88DMAEntry *prev;    /* doubly linked list of live entries */
+    RTW88DMAEntry *hnext;   /* hash chain keyed by phys */
+    unsigned cls;           /* bounce pool size class; 0 = not poolable */
 };
 
 class RTW88HwOps;
@@ -94,6 +98,14 @@ public:
     virtual void   freeCoherentByPhys(IOPhysicalAddress phys) = 0;
     virtual void   setBounceOrigVA(IOPhysicalAddress phys, void *orig_va) = 0;
     virtual void   syncBounceForCpu(IOPhysicalAddress dma, size_t size) = 0;
+    /* Per-packet bounce buffer for dma_map_single(). The default keeps the old
+     * behaviour (fresh coherent allocation); AirPortRTW overrides it with a
+     * pooled, O(1) implementation. */
+    virtual void  *allocBounce(size_t size, IOPhysicalAddress *phys, void *orig_va) {
+        void *v = allocCoherent(size, phys);
+        if (v) setBounceOrigVA(*phys, orig_va);
+        return v;
+    }
     virtual void   resumeTxIfStalled() = 0;
     virtual ~RTW88HwOps() {}
 };
